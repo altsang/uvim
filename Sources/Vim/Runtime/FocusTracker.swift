@@ -553,10 +553,12 @@ public final class FocusTracker {
     }
 
     /// Electron apps (Signal, Slack…) keep their web content out of the AX
-    /// tree until a client asks with `AXManualAccessibility`, so the focused
-    /// element reads as the bare window and every key passes through. Asked
-    /// once per process; Chromium builds the tree asynchronously, so focus is
-    /// resolved again once it has had time to appear.
+    /// tree until a client asks, so the focused element reads as the bare
+    /// window and every key passes through. Signal (Electron 45) answers only
+    /// `AXEnhancedUserInterface`, and reports an error while setting it;
+    /// `AXManualAccessibility` is Electron's documented switch, kept for apps
+    /// that honour it. Asked once per process; Chromium builds the tree over a
+    /// few seconds, so focus is resolved again while it appears.
     private func exposeWebContent(of pid: pid_t, appElement: AXUIElement) {
         guard !webContentRequested.contains(pid),
               let url = NSRunningApplication(processIdentifier: pid)?.bundleURL,
@@ -564,13 +566,18 @@ public final class FocusTracker {
                   atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path
               ) else { return }
         webContentRequested.insert(pid)
-        let error = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        Diag.bind.log("pid \(pid, privacy: .public) AXManualAccessibility=\(error.rawValue, privacy: .public)")
-        guard error == .success else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-            MainActor.assumeIsolated { [weak self] in
-                guard let self, self.observedPid == pid else { return }
-                self.reverify(force: true)
+        let manual = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let enhanced = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        Diag.bind.log("""
+            pid \(pid, privacy: .public) expose web content: manual=\(manual.rawValue, privacy: .public) \
+            enhanced=\(enhanced.rawValue, privacy: .public)
+            """)
+        for delay in [0.5, 1.5, 3.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated { [weak self] in
+                    guard let self, self.observedPid == pid, self.binding == nil else { return }
+                    self.reverify(force: true)
+                }
             }
         }
     }
