@@ -80,6 +80,8 @@ public final class FocusTracker {
     private var mouseMonitor: Any?
     /// Shared stamp: the negative-cache window and the reverify rate limit.
     private var lastResolveAt: CFAbsoluteTime = 0
+    /// Electron processes already asked to expose their web content.
+    private var webContentRequested = Set<pid_t>()
     private var reverifyScheduled = false
     /// Throttles the keydown path; the pid is load-bearing, as nothing else marks an app change.
     private struct Denial: Equatable {
@@ -547,6 +549,30 @@ public final class FocusTracker {
         let appElement = AXUIElementCreateApplication(pid)
         observe(kAXFocusedUIElementChangedNotification, on: appElement)
         observe(kAXFocusedWindowChangedNotification, on: appElement)
+        exposeWebContent(of: pid, appElement: appElement)
+    }
+
+    /// Electron apps (Signal, Slack…) keep their web content out of the AX
+    /// tree until a client asks with `AXManualAccessibility`, so the focused
+    /// element reads as the bare window and every key passes through. Asked
+    /// once per process; Chromium builds the tree asynchronously, so focus is
+    /// resolved again once it has had time to appear.
+    private func exposeWebContent(of pid: pid_t, appElement: AXUIElement) {
+        guard !webContentRequested.contains(pid),
+              let url = NSRunningApplication(processIdentifier: pid)?.bundleURL,
+              FileManager.default.fileExists(
+                  atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path
+              ) else { return }
+        webContentRequested.insert(pid)
+        let error = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        Diag.bind.log("pid \(pid, privacy: .public) AXManualAccessibility=\(error.rawValue, privacy: .public)")
+        guard error == .success else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            MainActor.assumeIsolated { [weak self] in
+                guard let self, self.observedPid == pid else { return }
+                self.reverify(force: true)
+            }
+        }
     }
 
     /// `passUnretained` is safe: the tracker lives for the app's lifetime
