@@ -1,4 +1,5 @@
 import Core
+import AppKit
 import Foundation
 import os
 
@@ -13,6 +14,14 @@ enum Diag {
     /// Kept only for `isEnabled`, which `Logger` does not have.
     private static let cmdLevel = OSLog(subsystem: Log.subsystem, category: "cmd")
     private static let gateLevel = OSLog(subsystem: Log.subsystem, category: "gate")
+
+    /// One line per key decision, at debug level only: why a key reached the app or not.
+    static func key(_ event: KeyEvent, _ outcome: @autoclosure () -> String) {
+        guard gateLevel.isEnabled(type: .debug) else { return }
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-"
+        let line = "key kc=\(event.keyCode) front=\(front) \(outcome())"
+        gate.debug("\(line, privacy: .public)")
+    }
 
     static let recordsTextKey = "recordText"
 

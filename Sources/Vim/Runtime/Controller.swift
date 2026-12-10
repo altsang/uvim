@@ -186,7 +186,10 @@ public final class Controller {
             if !event.isRepeat { onToggleShortcut?() }
             return true
         }
-        guard enabled, event.kind == .keyDown else { return false }
+        guard enabled, event.kind == .keyDown else {
+            if event.kind == .keyDown { Diag.key(event, "vim off") }
+            return false
+        }
         // ⌃f/⌃b always tokenize; the field a command runs on may hand them back below.
         guard let token = gate(event, profile: Self.readsAppKeys) else {
             // The app gets this key, so a half-typed command must not outlive
@@ -195,13 +198,17 @@ public final class Controller {
             // ⌥←, `w` would delete a word somewhere else entirely).
             monitor.cancelPending()
             if state.field.mode.isInserting { monitor.markInsertLogLossy() }
+            Diag.key(event, "no token")
             return false
         }
 
         // An engage key is where a stale binding has teeth: a rate-limited full re-check.
         if Self.engageTokens.contains(token) { tracker.reverify() }
 
-        guard var binding = tracker.bindingForKeydown() else { return false }
+        guard var binding = tracker.bindingForKeydown() else {
+            Diag.key(event, "token=\(token) unbound")
+            return false
+        }
 
         // Free staleness guard: catches app switches even from apps that
         // never emit AX notifications. Overlay bindings are exempt — their
@@ -209,8 +216,10 @@ public final class Controller {
         if !binding.isOverlay,
            binding.pid != NSWorkspace.shared.frontmostApplication?.processIdentifier {
             tracker.scheduleReverify()
+            Diag.key(event, "token=\(token) stale binding pid=\(binding.pid)")
             return false
         }
+        Diag.key(event, "token=\(token) bound mode=\(state.field.mode)")
 
         let mode: RawMonitor.Mode
         switch state.field.mode {
