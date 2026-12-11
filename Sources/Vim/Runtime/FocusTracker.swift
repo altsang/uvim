@@ -80,8 +80,10 @@ public final class FocusTracker {
     private var mouseMonitor: Any?
     /// Shared stamp: the negative-cache window and the reverify rate limit.
     private var lastResolveAt: CFAbsoluteTime = 0
-    /// Electron processes already asked to expose their web content.
-    private var webContentRequested = Set<pid_t>()
+    /// When each Electron process was last asked to expose its web content.
+    private var webContentRequestedAt: [pid_t: CFAbsoluteTime] = [:]
+    /// Whether each process seen is an Electron app, read from its bundle once.
+    private var electronPids: [pid_t: Bool] = [:]
     private var reverifyScheduled = false
     /// Throttles the keydown path; the pid is load-bearing, as nothing else marks an app change.
     private struct Denial: Equatable {
@@ -135,7 +137,11 @@ public final class FocusTracker {
     /// focus without telling anyone.
     public func bindingForKeydown() -> Binding? {
         if let binding { return binding }
-        guard enabled, CFAbsoluteTimeGetCurrent() - lastResolveAt >= 0.15 else { return nil }
+        guard enabled else { return nil }
+        if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, policy(for: front) != .off {
+            exposeWebContent(of: front, retry: true)
+        }
+        guard CFAbsoluteTimeGetCurrent() - lastResolveAt >= 0.15 else { return nil }
         resolveAndPublish(revalidateGate: false)
         return binding
     }
@@ -510,6 +516,7 @@ public final class FocusTracker {
             teardownObserver()
             return
         }
+        exposeWebContent(of: app.processIdentifier)
         // Retarget first, resolve second: focus may not have landed yet, and
         // the fresh observer catches it when it does.
         retargetObserver(to: app.processIdentifier)
@@ -549,33 +556,48 @@ public final class FocusTracker {
         let appElement = AXUIElementCreateApplication(pid)
         observe(kAXFocusedUIElementChangedNotification, on: appElement)
         observe(kAXFocusedWindowChangedNotification, on: appElement)
-        exposeWebContent(of: pid, appElement: appElement)
+        exposeWebContent(of: pid)
     }
 
     /// Electron apps (Signal, Slack…) keep their web content out of the AX
-    /// tree until a client asks, so the focused element reads as the bare
-    /// window and every key passes through. Signal (Electron 45) answers only
-    /// `AXEnhancedUserInterface`, and reports an error while setting it;
-    /// `AXManualAccessibility` is Electron's documented switch, kept for apps
-    /// that honour it. Asked once per process; Chromium builds the tree over a
-    /// few seconds, so focus is resolved again while it appears.
-    private func exposeWebContent(of pid: pid_t, appElement: AXUIElement) {
-        guard !webContentRequested.contains(pid),
-              let url = NSRunningApplication(processIdentifier: pid)?.bundleURL,
-              FileManager.default.fileExists(
-                  atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path
-              ) else { return }
-        webContentRequested.insert(pid)
+    /// tree until a client asks, so the focused element reads as nothing or
+    /// the bare window and every key passes through. Signal (Electron 45)
+    /// answers only `AXEnhancedUserInterface`, and reports an error while
+    /// setting it; `AXManualAccessibility` is Electron's documented switch,
+    /// kept for apps that honour it.
+    ///
+    /// Asked at activation and when observing starts, without waiting for a
+    /// focused element (an unexposed app reports none, so waiting would never
+    /// ask). `retry` asks again, at most every 5 s, for a keydown that found
+    /// no field: an app can drop the flag. Chromium builds the tree over a few
+    /// seconds, so focus is resolved again while it appears.
+    private func exposeWebContent(of pid: pid_t, retry: Bool = false) {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
+        let isElectron = electronPids[pid] ?? {
+            let found = NSRunningApplication(processIdentifier: pid)?.bundleURL.map {
+                FileManager.default.fileExists(
+                    atPath: $0.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path
+                )
+            } ?? false
+            electronPids[pid] = found
+            return found
+        }()
+        guard isElectron else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        if let last = webContentRequestedAt[pid], !retry || now - last < 5 { return }
+        webContentRequestedAt[pid] = now
+        let appElement = AXUIElementCreateApplication(pid)
         let manual = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         let enhanced = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         Diag.bind.log("""
-            pid \(pid, privacy: .public) expose web content: manual=\(manual.rawValue, privacy: .public) \
-            enhanced=\(enhanced.rawValue, privacy: .public)
+            pid \(pid, privacy: .public) expose web content retry=\(retry ? 1 : 0, privacy: .public): \
+            manual=\(manual.rawValue, privacy: .public) enhanced=\(enhanced.rawValue, privacy: .public)
             """)
         for delay in [0.5, 1.5, 3.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 MainActor.assumeIsolated { [weak self] in
-                    guard let self, self.observedPid == pid, self.binding == nil else { return }
+                    guard let self, self.binding == nil,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
                     self.reverify(force: true)
                 }
             }
