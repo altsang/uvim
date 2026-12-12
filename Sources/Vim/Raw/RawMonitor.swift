@@ -96,6 +96,9 @@ public struct RawMonitor: Equatable, Sendable {
         insertLogIsLossless = true
     }
 
+    /// Whether a half-typed command (`z`, `d2`, `"a`…) is waiting for more keys.
+    public var hasPending: Bool { !pendingKeys.isEmpty }
+
     /// A key or a click went to the app, which may have moved the caret: drops the half-typed command, never the Insert typed log.
     public mutating func cancelPending() {
         pendingKeys = ""

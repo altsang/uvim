@@ -233,6 +233,17 @@ public final class Controller {
             if let engaged = CommandLoop.engage(token, host: &host) { return engaged }
         }
 
+        // Return sends from Normal and Visual mode, as in zsh's and Claude
+        // Code's vi modes: in a chat box Vim's <CR> (next line) has no line
+        // to move to, so it swallowed the key and the message could not be
+        // sent. `i` first collapses the block cursor, so an editor gets a
+        // newline at the caret rather than over the selected character.
+        if mode != .insert, token == "<CR>", !monitor.hasPending {
+            enterInsertForReturn(from: mode, binding: binding)
+            Diag.key(event, "token=<CR> sent to the app from \(mode)")
+            return false
+        }
+
         // Insert-mode non-Esc tokens must keep flowing through the monitor:
         // they build the insert log the dot body replays.
         switch monitor.feed(token, mode: mode, clicks: mode == .insert ? nil : Self.buttonEvents()) {
@@ -301,6 +312,23 @@ public final class Controller {
                 publishMode()
             }
             return true
+        }
+    }
+
+    /// Runs `<Esc>` (Visual only) then `i`, as if typed, so the app's Return lands in Insert at a plain caret.
+    private func enterInsertForReturn(from mode: RawMonitor.Mode, binding: FocusTracker.Binding) {
+        var current = mode
+        for key in mode == .visual ? ["<Esc>", "i"] : ["i"] {
+            guard case .command(let completed) = monitor.feed(key, mode: current) else { break }
+            seq &+= 1
+            let destination = KeyDestinationReads.verified(binding.pid)
+            var host = Host(controller: self, binding: binding, seq: seq, destination: destination)
+            if CommandLoop.command(completed, mode: current, host: &host) { publishMode() }
+            switch state.field.mode {
+            case .normal: current = .normal
+            case .visual: current = .visual
+            case .insert, .replace: current = .insert
+            }
         }
     }
 
